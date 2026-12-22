@@ -1,23 +1,20 @@
 use libp2p::{
-    core::upgrade,
     futures::StreamExt,
     identity::Keypair,
     kad::{self, store::MemoryStore, Mode},
-    mdns,
-    noise,
-    quic,
-    relay,
+    mdns, noise,
     request_response::{self, OutboundRequestId, ResponseChannel},
-    swarm::{NetworkBehaviour, Swarm, SwarmBuilder, SwarmEvent},
-    tcp, yamux, Multiaddr, PeerId as Libp2pPeerId, Transport,
+    swarm::{Swarm, SwarmEvent},
+    tcp, yamux, Multiaddr, PeerId as Libp2pPeerId, SwarmBuilder,
 };
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn, error};
+use tracing::{debug, info, warn};
 
 use crate::error::{DarkTermError, Result};
 use crate::identity::Identity;
+use super::behaviour::{ChatBehaviour, ChatBehaviourEvent};
 use super::{ChatRequest, ChatResponse, DiscoveryConfig};
 use super::protocol::create_chat_protocol;
 
@@ -28,18 +25,8 @@ pub struct P2PNode {
     pending_requests: HashMap<OutboundRequestId, PendingRequest>,
 }
 
-/// Network behavior combining all protocols
-#[derive(NetworkBehaviour)]
-pub struct ChatBehaviour {
-    chat: request_response::Behaviour<super::protocol::ChatCodec>,
-    kad: kad::Behaviour<MemoryStore>,
-    mdns: mdns::tokio::Behaviour,
-    relay_client: relay::client::Behaviour,
-    identify: libp2p::identify::Behaviour,
-}
-
 /// P2P events
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum P2PEvent {
     /// New peer discovered
     PeerDiscovered {
@@ -129,10 +116,7 @@ impl P2PNode {
 
         // Create Kademlia DHT
         let store = MemoryStore::new(peer_id);
-        let mut kad_config = kad::Config::default();
-        kad_config.set_protocol_names(vec![
-            libp2p::StreamProtocol::new("/darkterm/kad/1.0.0")
-        ]);
+        let kad_config = kad::Config::new(libp2p::StreamProtocol::new("/darkterm/kad/1.0.0"));
         let mut kad = kad::Behaviour::with_config(peer_id, store, kad_config);
         kad.set_mode(Some(Mode::Server));
 
@@ -145,14 +129,14 @@ impl P2PNode {
             }
         }
 
-        // Create mDNS
-        let mdns = mdns::tokio::Behaviour::new(
-            mdns::Config::default(),
-            peer_id,
-        ).map_err(|e| DarkTermError::Network(format!("Failed to create mDNS: {}", e)))?;
-
-        // Create relay client
-        let (relay_transport, relay_client) = relay::client::new(peer_id);
+        // Create mDNS, unless it is turned off
+        let mdns = if config.enable_mdns {
+            let behaviour = mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)
+                .map_err(|e| DarkTermError::Network(format!("Failed to create mDNS: {}", e)))?;
+            Some(behaviour)
+        } else {
+            None
+        };
 
         // Create identify protocol
         let identify = libp2p::identify::Behaviour::new(
@@ -162,27 +146,22 @@ impl P2PNode {
             )
         );
 
-        // Create behaviour
-        let behaviour = ChatBehaviour {
-            chat,
-            kad,
-            mdns,
-            relay_client,
-            identify,
-        };
-
-        // Build transport with QUIC and TCP
+        // Build transport with TCP, QUIC and relay support, all encrypted with Noise or TLS 1.3
         let swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
+            .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+            .map_err(|e| DarkTermError::Network(format!("Failed to set up TCP: {}", e)))?
             .with_quic()
-            .with_other_transport(|keypair| {
-                tcp::tokio::Transport::default()
-                    .upgrade(upgrade::Version::V1)
-                    .authenticate(noise::Config::new(keypair)?)
-                    .multiplex(yamux::Config::default())
-                    .or_transport(relay_transport)
-            })?
-            .with_behaviour(|_| behaviour)?
+            .with_relay_client(noise::Config::new, yamux::Config::default)
+            .map_err(|e| DarkTermError::Network(format!("Failed to set up relay client: {}", e)))?
+            .with_behaviour(|_, relay_client| ChatBehaviour {
+                chat,
+                kad,
+                mdns: mdns.into(),
+                relay_client,
+                identify,
+            })
+            .map_err(|e| DarkTermError::Network(format!("Failed to create behaviour: {}", e)))?
             .with_swarm_config(|cfg| {
                 cfg.with_idle_connection_timeout(Duration::from_secs(60))
             })
@@ -258,43 +237,49 @@ impl P2PNode {
         info!("Starting P2P node event loop");
 
         loop {
-            match self.swarm.select_next_some().await {
-                SwarmEvent::NewListenAddr { address, .. } => {
-                    info!("Listening on {}", address);
-                    let _ = self.event_tx.send(P2PEvent::NewListenAddr { address });
-                }
+            let event = self.swarm.select_next_some().await;
+            self.handle_swarm_event(event);
+        }
+    }
 
-                SwarmEvent::Behaviour(ChatBehaviourEvent::Chat(event)) => {
-                    self.handle_chat_event(event);
-                }
-
-                SwarmEvent::Behaviour(ChatBehaviourEvent::Mdns(event)) => {
-                    self.handle_mdns_event(event);
-                }
-
-                SwarmEvent::Behaviour(ChatBehaviourEvent::Kad(event)) => {
-                    self.handle_kad_event(event);
-                }
-
-                SwarmEvent::Behaviour(ChatBehaviourEvent::Identify(event)) => {
-                    self.handle_identify_event(event);
-                }
-
-                SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
-                    info!("Connection established with peer {}", peer_id);
-                    let _ = self.event_tx.send(P2PEvent::ConnectionEstablished {
-                        peer_id,
-                        endpoint: format!("{:?}", endpoint),
-                    });
-                }
-
-                SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
-                    info!("Connection closed with peer {}: {:?}", peer_id, cause);
-                    let _ = self.event_tx.send(P2PEvent::PeerDisconnected { peer_id });
-                }
-
-                _ => {}
+    /// Handle one event from the swarm
+    fn handle_swarm_event(&mut self, event: SwarmEvent<ChatBehaviourEvent>) {
+        match event {
+            SwarmEvent::NewListenAddr { address, .. } => {
+                info!("Listening on {}", address);
+                let _ = self.event_tx.send(P2PEvent::NewListenAddr { address });
             }
+
+            SwarmEvent::Behaviour(ChatBehaviourEvent::Chat(event)) => {
+                self.handle_chat_event(event);
+            }
+
+            SwarmEvent::Behaviour(ChatBehaviourEvent::Mdns(event)) => {
+                self.handle_mdns_event(event);
+            }
+
+            SwarmEvent::Behaviour(ChatBehaviourEvent::Kad(event)) => {
+                self.handle_kad_event(event);
+            }
+
+            SwarmEvent::Behaviour(ChatBehaviourEvent::Identify(event)) => {
+                self.handle_identify_event(event);
+            }
+
+            SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
+                info!("Connection established with peer {}", peer_id);
+                let _ = self.event_tx.send(P2PEvent::ConnectionEstablished {
+                    peer_id,
+                    endpoint: format!("{:?}", endpoint),
+                });
+            }
+
+            SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
+                info!("Connection closed with peer {}: {:?}", peer_id, cause);
+                let _ = self.event_tx.send(P2PEvent::PeerDisconnected { peer_id });
+            }
+
+            _ => {}
         }
     }
 
@@ -389,7 +374,7 @@ impl P2PNode {
     /// Handle Identify protocol events
     fn handle_identify_event(&mut self, event: libp2p::identify::Event) {
         match event {
-            libp2p::identify::Event::Received { peer_id, info } => {
+            libp2p::identify::Event::Received { peer_id, info, .. } => {
                 debug!("Identified peer {}: {:?}", peer_id, info);
 
                 // Add addresses to Kademlia
@@ -400,7 +385,7 @@ impl P2PNode {
 
             libp2p::identify::Event::Sent { .. } => {}
             libp2p::identify::Event::Pushed { .. } => {}
-            libp2p::identify::Event::Error { peer_id, error } => {
+            libp2p::identify::Event::Error { peer_id, error, .. } => {
                 warn!("Identify error with peer {}: {:?}", peer_id, error);
             }
         }
@@ -423,5 +408,54 @@ impl P2PNode {
     /// Get listening addresses
     pub fn listeners(&self) -> Vec<Multiaddr> {
         self.swarm.listeners().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two nodes connect over loopback TCP and complete one request and response.
+    #[tokio::test]
+    async fn test_two_nodes_exchange_ping() {
+        let config = DiscoveryConfig::new().disable_mdns();
+        let (mut alice, mut alice_rx) = P2PNode::new(&Identity::generate(), config.clone())
+            .await
+            .unwrap();
+        let (mut bob, mut bob_rx) = P2PNode::new(&Identity::generate(), config).await.unwrap();
+        let bob_id = *bob.local_peer_id();
+        bob.swarm.listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap()).unwrap();
+
+        let exchange = async {
+            loop {
+                tokio::select! {
+                    event = alice.swarm.select_next_some() => alice.handle_swarm_event(event),
+                    event = bob.swarm.select_next_some() => bob.handle_swarm_event(event),
+                    Some(event) = bob_rx.recv() => match event {
+                        P2PEvent::NewListenAddr { address } => alice.dial(bob_id, address).unwrap(),
+                        P2PEvent::IncomingRequest { request, channel, .. } => {
+                            assert!(matches!(request, ChatRequest::Ping));
+                            bob.send_response(channel, ChatResponse::Pong).unwrap();
+                        }
+                        _ => {}
+                    },
+                    Some(event) = alice_rx.recv() => match event {
+                        P2PEvent::ConnectionEstablished { peer_id, .. } => {
+                            alice.send_request(peer_id, ChatRequest::Ping).unwrap();
+                        }
+                        P2PEvent::ResponseReceived { peer_id, response } => {
+                            assert_eq!(peer_id, bob_id);
+                            assert!(matches!(response, ChatResponse::Pong));
+                            break;
+                        }
+                        P2PEvent::RequestFailed { error, .. } => panic!("request failed: {}", error),
+                        _ => {}
+                    },
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), exchange)
+            .await
+            .expect("nodes did not complete the exchange in time");
     }
 }

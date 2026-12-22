@@ -202,6 +202,10 @@ impl StateManager {
             }
         }
 
+        // Other systems have no directory fsync
+        #[cfg(not(unix))]
+        let _ = dir;
+
         Ok(())
     }
 

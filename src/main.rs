@@ -5,7 +5,7 @@ mod state;
 mod network;
 mod ui;
 
-use tracing::{info, error, warn};
+use tracing::{info, error};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use crate::error::Result;
@@ -16,18 +16,23 @@ use crate::ui::{TerminalUI, UIEvent, terminal::DisplayMessage};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize logging
+    // Initialize keystore
+    let keystore = Keystore::new()?;
+
+    // Log to a file: the terminal itself is taken over by the UI
+    let log_file = std::fs::File::create(keystore.path().join("darkterm.log"))?;
     fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("info"))
         )
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(log_file))
         .init();
 
     info!("Starting DarkTerm - Encrypted P2P Terminal Messenger");
 
-    // Initialize keystore and load/create identity
-    let keystore = Keystore::new()?;
+    // Load or create identity
     let identity = keystore.load_or_create_identity()?;
 
     info!("Identity loaded: {}", identity.peer_id());
@@ -38,7 +43,7 @@ async fn main() -> Result<()> {
 
     // Initialize state manager
     let state_dir = keystore.path().join("state");
-    let pickle_key = [0u8; 32]; // In production, derive this from user password or identity
+    let pickle_key = identity.derive_storage_key();
     let state_manager = StateManager::new(state_dir, pickle_key)?;
 
     // Initialize P2P network
@@ -58,7 +63,8 @@ async fn main() -> Result<()> {
     });
 
     // Initialize terminal UI
-    let ui = TerminalUI::new();
+    let mut ui = TerminalUI::new();
+    ui.set_status(format!("Your fingerprint: {}", identity.fingerprint()));
     let (ui_msg_tx, ui_msg_rx) = tokio::sync::mpsc::unbounded_channel();
 
     // Start UI
@@ -75,8 +81,8 @@ async fn main() -> Result<()> {
         ui_msg_tx,
     ).await?;
 
-    // Wait for P2P node to finish
-    let _ = p2p_handle.await;
+    // The P2P event loop never returns by itself, so stop it
+    p2p_handle.abort();
 
     info!("DarkTerm shut down gracefully");
     Ok(())
@@ -115,8 +121,15 @@ async fn run_event_loop(
                     }
 
                     UIEvent::SendMessage(message) => {
-                        info!("User wants to send message: {}", message);
-                        // In a full implementation, this would send via P2P
+                        // Never log what was typed. Sending needs an encrypted session, which is
+                        // not connected to the network layer yet, so say so instead.
+                        info!("Message not sent ({} characters)", message.chars().count());
+                        let _ = ui_msg_tx.send(DisplayMessage {
+                            peer_id: "darkterm".to_string(),
+                            content: "Not sent: messaging is not implemented yet.".to_string(),
+                            timestamp: chrono::Utc::now(),
+                            is_sent: false,
+                        });
                     }
 
                     UIEvent::AddPeer(peer_info) => {
@@ -157,14 +170,14 @@ async fn handle_p2p_event(
             info!("Connection established: {} via {}", peer_id, endpoint);
         }
 
-        P2PEvent::IncomingRequest { peer_id, request, channel } => {
+        P2PEvent::IncomingRequest { peer_id, .. } => {
             info!("Incoming request from peer: {}", peer_id);
 
             // In a full implementation, handle different request types
             // For now, just acknowledge
         }
 
-        P2PEvent::ResponseReceived { peer_id, response } => {
+        P2PEvent::ResponseReceived { peer_id, .. } => {
             info!("Response received from peer: {}", peer_id);
         }
 

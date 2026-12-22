@@ -63,6 +63,14 @@ impl Identity {
         self.signing_key.to_bytes()
     }
 
+    /// Derive the key that encrypts saved session state on this device
+    pub fn derive_storage_key(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"darkterm session storage v1");
+        hasher.update(self.signing_key.to_bytes());
+        hasher.finalize().into()
+    }
+
     /// Generate fingerprint for TOFU verification
     pub fn fingerprint(&self) -> Fingerprint {
         Fingerprint::from_public_key(&self.verifying_key)
@@ -139,5 +147,3 @@ impl std::fmt::Display for Fingerprint {
         write!(f, "{}", self.0)
     }
 }
-
-// Add hex crate to Cargo.toml

@@ -1,3 +1,4 @@
+mod behaviour;
 pub mod swarm;
 pub mod discovery;
 pub mod protocol;

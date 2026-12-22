@@ -1,13 +1,13 @@
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
-    text::{Line, Span, Text},
+    style::{Color, Style},
+    text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
     Terminal,
 };
@@ -111,11 +111,13 @@ impl TerminalUI {
                 // Handle input
                 if event::poll(std::time::Duration::from_millis(100)).unwrap_or(false) {
                     if let Ok(Event::Key(key)) = event::read() {
+                        // Windows also reports key releases, which would type every letter twice
+                        if key.kind == KeyEventKind::Release {
+                            continue;
+                        }
+
                         match self.handle_key_event(key.code, key.modifiers) {
-                            Some(UIEvent::Quit) => {
-                                let _ = ui_event_tx.send(UIEvent::Quit);
-                                break;
-                            }
+                            Some(UIEvent::Quit) => break,
                             Some(event) => {
                                 let _ = ui_event_tx.send(event);
                             }
@@ -133,6 +135,9 @@ impl TerminalUI {
                 DisableMouseCapture
             );
             let _ = terminal.show_cursor();
+
+            // Tell the app to exit only once the terminal is restored
+            let _ = ui_event_tx.send(UIEvent::Quit);
         });
 
         Ok(ui_event_rx)
@@ -161,7 +166,7 @@ impl TerminalUI {
             .iter()
             .rev()
             .skip(self.scroll_offset)
-            .take(area.height as usize - 2) // Account for border
+            .take((area.height as usize).saturating_sub(2)) // Account for border
             .rev()
             .map(|msg| {
                 let time_str = msg.timestamp.format("%H:%M:%S").to_string();

@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use libp2p::{
     request_response::{self, ProtocolSupport},
     StreamProtocol,
@@ -68,6 +69,7 @@ pub enum ChatResponse {
 #[derive(Debug, Clone, Default)]
 pub struct ChatCodec;
 
+#[async_trait]
 impl request_response::Codec for ChatCodec {
     type Protocol = StreamProtocol;
     type Request = ChatRequest;

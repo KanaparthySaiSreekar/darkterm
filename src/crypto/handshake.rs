@@ -80,28 +80,15 @@ impl X3DHHandshake {
         Ok(())
     }
 
-    /// Convert Ed25519 identity to X25519 public key for DH
+    /// The identity's Ed25519 public key as an X25519 public key (the standard birational map)
     fn identity_to_x25519_public(identity: &Identity) -> [u8; 32] {
-        // In production, use proper Ed25519->X25519 conversion
-        // For now, hash the public key (simplified)
-        let mut hasher = Sha256::new();
-        hasher.update(identity.public_key().as_bytes());
-        let hash = hasher.finalize();
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&hash);
-        key
+        identity.public_key().to_montgomery().to_bytes()
     }
 
-    /// Convert Ed25519 identity to X25519 secret key for DH
+    /// The X25519 secret key that belongs to `identity_to_x25519_public`
     fn identity_to_x25519_secret(identity: &Identity) -> StaticSecret {
-        // In production, use proper Ed25519->X25519 conversion
-        // For now, hash the signing key (simplified)
-        let mut hasher = Sha256::new();
-        hasher.update(&identity.signing_key_bytes());
-        let hash = hasher.finalize();
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&hash);
-        StaticSecret::from(key)
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&identity.signing_key_bytes());
+        StaticSecret::from(signing_key.to_scalar_bytes())
     }
 }
 
@@ -237,6 +224,16 @@ impl HandshakeResponder {
 mod tests {
     use super::*;
     use crate::identity::Identity;
+
+    #[test]
+    fn test_identity_key_conversion_gives_a_matching_pair() {
+        let identity = Identity::generate();
+        let secret = X3DHHandshake::identity_to_x25519_secret(&identity);
+        assert_eq!(
+            PublicKey::from(&secret).to_bytes(),
+            X3DHHandshake::identity_to_x25519_public(&identity)
+        );
+    }
 
     #[test]
     fn test_x3dh_handshake() {
